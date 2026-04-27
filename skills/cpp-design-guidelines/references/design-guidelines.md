@@ -1,7 +1,7 @@
 # Framework Design Guidelines (Adapted for C++)
 
 > This document is adapted from [Microsoft Framework Design Guidelines](https://learn.microsoft.com/en-us/dotnet/standard/design-guidelines/) for C++17/C++20 development.
-> Error handling adapted from exception-based to value-based (`std::expected` [C++23] / `std::optional`).
+> Error handling follows .NET's exception model adapted for C++: `throw` with `<stdexcept>` types for errors, `TryXxx` pattern for expected failures.
 
 ---
 
@@ -624,8 +624,7 @@ private:
 ### Constructor Design
 
 - **DO** minimal work in constructors.
-- **DO** use private constructor with public static factory returning `std::expected<T, Error>` [C++23] when construction may fail.
-- **DO** use member initializer lists.
+- **DO** use private constructor with public static factory when construction involves complex validation. The factory throws on failure, keeping the constructor simple and infallible.
 
 ```cpp
 // Good - factory function for fallible construction
@@ -633,15 +632,12 @@ class FileReader {
     FileReader(std::string path, std::ifstream stream)
         : path_(std::move(path)), stream_(std::move(stream)) {}
 public:
-    static auto Open(std::string_view path) -> std::expected<FileReader, Error> {
-        try {
-            std::ifstream stream{std::string{path}};
-            if (!stream.is_open())
-                return std::unexpected(Error::FileNotFound);
-            return FileReader{std::string{path}, std::move(stream)};
-        } catch (const std::exception& e) {
-            return std::unexpected(Error::System{e.what()});
-        }
+    static FileReader Open(std::string_view path) {
+        std::ifstream stream{std::string{path}};
+        if (!stream.is_open())
+            throw std::runtime_error("File not found: " + std::string(path));
+        return FileReader{std::string{path}, std::move(stream)};
+    }
     }
 private:
     std::string path_;
@@ -727,191 +723,112 @@ protected:
 
 ## Error Handling Guidelines
 
-### Return Value Strategy
+### Exception-Based Error Handling (.NET-inspired)
 
-- **DO** use `std::expected<T, E>` [C++23] for operations that can fail with error detail.
-- **DO** use `std::optional<T>` for operations where "no value" is the only failure mode.
-- **DO** use `bool` for simple success/fail with no payload.
-- **DO NOT** use exceptions for error reporting in user code.
-
-```cpp
-// Good - expected for fallible operations with error detail
-auto ParseConfig(std::string_view path) -> std::expected<Config, Error>;
-
-// Good - optional for "not found" / "no value"
-auto FindUser(int id) -> std::optional<User>;
-
-// Good - bool for simple success/fail
-bool TrySave(const Document& doc);
-```
-
-### No-Throw Policy
-
-- **NEVER** throw from user code.
-- **NEVER** define custom exception classes.
-- **DO** use `std::expected<T, E>` [C++23] for operations with error detail.
-- **DO** use `std::optional<T>` for "no value" without error detail.
-- **DO** use `bool` for simple success/fail.
+- **DO** use `throw` with `<stdexcept>` types for programming errors, invalid input, and unrecoverable failures.
+- **DO** provide `TryXxx` methods returning `bool` for expected/normal failure conditions.
+- **DO** use `assert` only for internal invariants unreachable from public API.
+- **DO** define project-specific exception classes inheriting from `std::exception` or `std::runtime_error` when standard types lack needed context (paramName, error codes, file paths).
 
 ```cpp
-// Good - value-based error handling
-auto LoadTexture(std::string_view path) -> std::expected<Texture, Error> {
-    auto data = ReadFile(path);
-    if (!data)
-        return std::unexpected(data.error());
-    return DecodeImage(*data);
+// Good — throw for invalid input
+int32_t Parse(std::string_view s) {
+    int32_t result;
+    if (!TryParse(s, result))
+        throw std::invalid_argument("Invalid format: " + std::string(s));
+    return result;
 }
 
-// Avoid - throwing from user code
-Texture LoadTexture(std::string_view path) {
-    auto data = ReadFile(path);
-    if (!data)
-        throw std::runtime_error("Failed to read file");  // NEVER do this
-    return DecodeImage(*data);
+// Good — TryXxx for expected failure (no throw)
+bool TryParse(std::string_view s, int32_t& result) noexcept {
+    // parse logic, return false on bad input
+}
+
+// Good — throw for bounds violation
+T& operator[](int32_t index) {
+    if (static_cast<uint32_t>(index) >= static_cast<uint32_t>(count_))
+        throw std::out_of_range("index");
+    return items_[index];
+}
+
+// Good — throw for invalid state
+T& Front() {
+    if (count_ == 0)
+        throw std::logic_error("Front() called on empty container");
+    return items_[0];
 }
 ```
 
-### Boundary Try/Catch
+### Standard C++ Exception Types
 
-- **PERMITTED ONLY** for wrapping: `std::filesystem` ops, JSON parsers, third-party APIs.
-- **DO** catch and convert to `std::expected` [C++23] or `std::optional` -- NEVER rethrow.
-- **DO NOT** allow exceptions to propagate beyond the boundary function.
+Use `<stdexcept>` types where they fit. Only define custom exceptions when standard types lack needed context.
 
-```cpp
-// Good - boundary function wrapping std::filesystem
-auto GetFileSize(std::string_view path) -> std::expected<uintmax_t, Error> {
-    try {
-        return std::filesystem::file_size(path);
-    } catch (const std::filesystem::filesystem_error& e) {
-        return std::unexpected(Error::FileSystem{e.what()});
-    }
-}
+| Situation | C++ Type | .NET Equivalent |
+|-----------|----------|-----------------|
+| Invalid argument | `std::invalid_argument` | ArgumentException |
+| Value out of range | `std::out_of_range` | ArgumentOutOfRangeException |
+| Invalid state for operation | `std::logic_error` | InvalidOperationException |
+| Runtime failure | `std::runtime_error` | Exception |
+| Overflow | `std::overflow_error` | OverflowException |
+| Underflow | `std::underflow_error` | — |
+| Domain-specific error | Custom : `std::runtime_error` | Custom : Exception |
 
-// Good - boundary function wrapping JSON parser
-auto ParseJson(std::string_view input) -> std::expected<JsonValue, Error> {
-    try {
-        return json::parse(input);
-    } catch (const json::parse_error& e) {
-        return std::unexpected(Error::Parse{e.what()});
-    }
-}
+### Custom Exception Classes
 
-// Avoid - rethrowing from boundary
-auto GetFileSize(std::string_view path) -> uintmax_t {
-    try {
-        return std::filesystem::file_size(path);
-    } catch (...) {
-        throw;  // NEVER rethrow -- convert to expected/optional instead
-    }
-}
-```
-
-### Error Type Design
-
-- **DO** define domain-specific `enum class Error {}` or struct with code + message.
-- **DO NOT** define exception class hierarchies.
-- **DO** keep error types simple and composable.
+When `<stdexcept>` types are insufficient (need paramName, error code, file path), define lightweight custom exceptions:
 
 ```cpp
-// Good - enum-based error type
-enum class Error {
-    InvalidArgument,
-    OutOfRange,
-    FileNotFound,
-    PermissionDenied,
-    OutOfMemory,
-};
-
-// Good - struct with code + message for richer errors
-struct Error {
-    enum Code {
-        InvalidArgument,
-        OutOfRange,
-        Runtime,
-        FileNotFound,
-        OutOfMemory,
-    };
-    Code code;
-    std::string message;
-
-    static Error InvalidArgument(std::string msg) { return {Code::InvalidArgument, std::move(msg)}; }
-    static Error OutOfRange(std::string msg) { return {Code::OutOfRange, std::move(msg)}; }
-    static Error Runtime(std::string msg) { return {Code::Runtime, std::move(msg)}; }
-    static Error FileNotFound(std::string msg) { return {Code::FileNotFound, std::move(msg)}; }
-    static Error OutOfMemory(std::string msg) { return {Code::OutOfMemory, std::move(msg)}; }
-};
-
-// Avoid - exception class hierarchy
-class AppException : public std::runtime_error { /* ... */ };         // NEVER
-class FileException : public AppException { /* ... */ };              // NEVER
-class PermissionException : public FileException { /* ... */ };      // NEVER
-```
-
-### Standard Error Type Mapping
-
-| Error Situation | C++ Error Type |
-|-----------------|----------------|
-| Invalid parameter | Return `std::unexpected(Error::InvalidArgument)` |
-| Value out of range | Return `std::unexpected(Error::OutOfRange)` |
-| Precondition violation | `static_assert` or return `std::unexpected` |
-| Runtime failure | Return `std::unexpected(Error::Runtime{msg})` |
-| Resource exhaustion | Return `std::unexpected(Error::OutOfMemory)` |
-
-### Factory Function Pattern
-
-- **DO** use private constructor + public static factory returning `std::expected<T, Error>` [C++23] when construction may fail.
-- **DO** keep the constructor simple and infallible; move all fallible logic into the factory.
-
-```cpp
-class Connection {
-    Connection(Socket socket, Config config)
-        : socket_(std::move(socket)), config_(std::move(config)) {}
+// Good — custom exception with domain context
+class FileNotFoundException : public std::runtime_error {
 public:
-    static auto Create(std::string_view host, uint16_t port)
-        -> std::expected<Connection, Error>
-    {
-        auto socket = Socket::Connect(host, port);
-        if (!socket)
-            return std::unexpected(socket.error());
-
-        auto config = NegotiateConfig(*socket);
-        if (!config)
-            return std::unexpected(config.error());
-
-        return Connection{std::move(*socket), std::move(*config)};
-    }
-
+    explicit FileNotFoundException(std::string path)
+        : std::runtime_error("File not found: " + path), path_(std::move(path)) {}
+    [[nodiscard]] const std::string& GetPath() const noexcept { return path_; }
 private:
-    Socket socket_;
-    Config config_;
+    std::string path_;
+};
+
+// Good — custom exception hierarchy for a domain
+class ParseError : public std::invalid_argument {
+public:
+    ParseError(std::string_view input, int32_t position)
+        : std::invalid_argument("Parse error at position " + std::to_string(position)),
+          position_(position) {}
+    [[nodiscard]] int32_t GetPosition() const noexcept { return position_; }
+private:
+    int32_t position_;
 };
 ```
 
-### Monadic Chaining
+### Dual API Pattern (Parse + TryParse)
 
-- **DO** use `and_then`, `transform`, and `or_else` for composing fallible operations.
-- **DO** prefer chaining over nested `if` checks for multi-step pipelines.
+- **DO** provide both a throwing and a non-throwing variant for every parsing/lookup operation.
+- **DO** implement the throwing version by delegating to TryXxx.
 
 ```cpp
-// Good - monadic chaining with and_then / transform
-auto result = ReadFile(path)
-    .and_then(ParseJson)
-    .and_then(ValidateSchema)
-    .transform([](const JsonValue& v) { return v.as<Config>(); });
+// Throwing version — delegates to TryParse
+int32_t Parse(std::string_view s) {
+    int32_t result;
+    if (!TryParse(s, result))
+        throw std::invalid_argument("Invalid format: " + std::string(s));
+    return result;
+}
 
-// Good - or_else for recovery / error transformation
-auto config = LoadConfig("user.toml")
-    .or_else([](Error) { return LoadConfig("default.toml"); });
-
-// Equivalent imperative style (more verbose, less composable)
-auto file = ReadFile(path);
-if (!file) return std::unexpected(file.error());
-auto json = ParseJson(*file);
-if (!json) return std::unexpected(json.error());
-auto valid = ValidateSchema(*json);
-if (!valid) return std::unexpected(valid.error());
-return valid->as<Config>();
+// Non-throwing version — always noexcept
+bool TryParse(std::string_view s, int32_t& result) noexcept {
+    if (s.empty()) return false;
+    // ... parse logic ...
+    return true;
+}
 ```
+
+### noexcept Guidance
+
+- **DO** mark `noexcept` on functions that genuinely cannot fail: getters, comparisons, arithmetic on value types.
+- **DO** mark `noexcept` on all TryXxx methods.
+- **DO** mark `noexcept` on move constructors and move assignment operators.
+- **DO NOT** mark `noexcept` on functions that throw: Parse, operator[] with bounds checking.
+- Floating-point division by zero returns `Infinity`/`NaN` per IEEE 754 — no exception.
 
 ---
 
@@ -996,6 +913,6 @@ void Process(const Data& data);
 | Use `enum class` | Use unscoped `enum` |
 | Use `std::string_view` for params | Force `std::string` copy |
 | Use RAII | Use raw new/delete |
-| Return `expected`/`optional` [C++23] | Throw exceptions |
+| Throw for errors, TryXxx for expected failures | Use `assert` in public API |
 | Use `override` and `final` | Forget virtual destructor |
 | Prefer composition | Deep inheritance hierarchies |

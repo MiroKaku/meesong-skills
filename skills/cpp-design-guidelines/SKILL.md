@@ -2,9 +2,9 @@
 name: cpp-design-guidelines
 description: >-
   C++ multi-paradigm expert for C++20/23/26: OOP design, functional
-  programming (ranges, monadic chaining, HOFs), no-throw error handling
-  (std::expected/optional), naming conventions (Framework Design Guidelines),
-  type/member/parameter design, and paradigm selection.
+  programming (ranges, monadic chaining, HOFs), exception-based error handling
+  (.NET-inspired throw + TryXxx pattern), naming conventions (Framework Design
+  Guidelines), type/member/parameter design, and paradigm selection.
   Use this skill whenever writing, reviewing, refactoring, or designing
   C++ code where naming, style, type design, or API conventions matter
   — including naming conventions (PascalCase classes/methods, camelCase
@@ -13,8 +13,8 @@ description: >-
   enum class), member design (constructors, explicit, initializer lists,
   operator overloading, getters/setters, Is/Has/Can bool naming),
   extensibility patterns (NVI, virtual, final, composition over inheritance),
-  error handling (std::expected, std::optional, no-throw policy, boundary
-  try/catch), functional patterns (ranges pipelines, fold_left, monadic
+  error handling (exception-based with throw + TryXxx, <stdexcept> types,
+  custom exception classes, noexcept guidance), functional patterns (ranges pipelines, fold_left, monadic
   chaining, HOFs, concepts, constexpr), and modern C++ usage (string_view,
   span, unique_ptr/shared_ptr ownership, RAII including error paths, no raw
   new/delete). Trigger when the user asks about C++ naming style, wants
@@ -62,7 +62,7 @@ Determine mode from conversation context:
 5. **Immutability by Default.** Use `const`, `constexpr`, value objects. Produce new values instead of mutating. Use immediately-invoked lambdas for complex `const` initialization.
 6. **Declarative over Imperative.** Replace raw `for`/`while` with `std::views::filter`, `transform`, `fold_left`, `chunk_by`, `enumerate`, `zip`. Every raw loop is a missed opportunity for a named algorithm.
 7. **Concepts over Unconstrained Templates.** Use `template<std::ranges::range R>` instead of raw `typename`. Custom concepts document intent and produce clear error messages.
-8. **No-Throw Error Handling.** User code MUST NOT `throw`. Use `std::expected<T, E>` [C++23] or `std::optional<T>` for error reporting. `try/catch` is permitted ONLY at system boundaries to catch third-party/standard-library exceptions, and MUST immediately convert to `expected`/`optional`. See Error Handling Strategy below.
+8. **Exception-Based Error Handling (.NET-inspired).** Follow .NET's exception model adapted for C++. Use `throw` (with `<stdexcept>` types) for programming errors, invalid input, and unrecoverable failures. Provide `TryXxx` methods (returning `bool`) for expected/normal failure conditions (parsing, lookups). Use `assert` only for internal invariants unreachable from public API. Define project-specific exception hierarchies inheriting from `std::exception` when `<stdexcept>` types are insufficient. See Error Handling Strategy below.
 9. **Value Semantics over Indirection.** Prefer value passing, `std::span`, `std::unique_ptr`. Avoid raw pointer iteration. Use `std::string_view` for read-only string parameters.
 10. **Maximize constexpr.** Push computation to compile time. Use `constexpr` lambdas and algorithms. Validate invariants with `static_assert`. Use `consteval` for mandatory compile-time evaluation.
 11. **High Cohesion, Low Coupling.** Pay attention to function encapsulation and reuse. Clear, unambiguous semantics. Refactored code must be completely equivalent to original logic.
@@ -86,74 +86,77 @@ For detailed mixed-paradigm patterns (RAII+FP, Factory+monadic, Interface+strate
 
 ### Decision tree
 
-| Question | Answer | Use |
+| Scenario | Pattern | Example |
 |-|-|-|
-| Can this operation fail? | No | Return value directly |
-| Failure = "no value" (lookup miss, parse nothing) | Yes | `std::optional<T>` |
-| Failure needs error detail | Yes | `std::expected<T, Error>` [C++23] |
-| Simple success/fail, no payload | Yes | `bool` return |
+| Failure = programming error or invalid input | **`throw` exception** | `Parse("abc")` → `throw std::invalid_argument(...)` |
+| Failure = expected/normal condition | **`TryXxx` returns `bool`** | `TryParse("abc", result)` → `return false` |
+| Internal invariant (never reaches user) | **`assert`** | Buffer size calculation in private helper |
+| IO errors | **`throw std::runtime_error`** | `ReadFile(path)` → `throw std::runtime_error("file not found")` |
+| Simple success/fail, no payload | **`bool` return** | `Set::Add(item)` → false if duplicate |
 
-### No-throw policy
+### Standard C++ Exception Types
+
+Use `<stdexcept>` types where they fit, define project-specific types when needed:
+
+| Situation | C++ Type | .NET Equivalent |
+|-|-|-|
+| Invalid argument | `std::invalid_argument` | ArgumentException |
+| Value out of range | `std::out_of_range` | ArgumentOutOfRangeException |
+| Invalid state for operation | `std::logic_error` | InvalidOperationException |
+| Runtime failure | `std::runtime_error` | Exception |
+| Overflow | `std::overflow_error` | OverflowException |
+| Domain-specific error | Custom class : `std::runtime_error` | Custom : Exception |
+
+For projects that need richer exception hierarchies (paramName, error codes, etc.), define custom classes inheriting from `std::exception` or `std::runtime_error`.
+
+### Exception Rules
 
 ```
-User code:
-  ❌ throw / throw; (rethrow) — FORBIDDEN
-  ❌ #include <stdexcept> for throwing — FORBIDDEN
-  ❌ Custom exception classes — FORBIDDEN
-  ✅ std::expected<T, Error> — primary error path
-  ✅ std::optional<T> — absence without error detail
-  ✅ bool — simple success/fail
+Throwing:
+  ✅ throw std::invalid_argument("paramName") — invalid input
+  ✅ throw std::out_of_range("index") — index < 0 or >= count
+  ✅ throw std::logic_error("message") — operation invalid for current state
+  ✅ throw std::runtime_error("message") — IO errors, unrecoverable failures
+  ✅ throw std::overflow_error("message") — integer overflow
 
-System boundary (catching third-party exceptions):
-  ✅ try/catch wrapping std::filesystem, JSON parsers, third-party APIs
-  ✅ Catch block MUST return expected/optional, NEVER rethrow
-  ❌ Letting exceptions propagate beyond boundary function
+TryXxx pattern (expected failure, no throw):
+  ✅ bool TryParse(std::string_view s, int32_t& result) noexcept
+  ✅ bool TryGetValue(const Key& key, Value& value) const
+  ✅ bool TryDequeue(T& result)
+  ✅ bool TryPop(T& result)
+
+Internal only (assert):
+  ✅ assert(capacity > 0) — in private allocation helper
+  ❌ assert(index >= 0) in public operator[] — use throw std::out_of_range instead
 ```
 
-### Factory function pattern
+### Dual API Pattern (Parse + TryParse)
 
-When construction may fail, use a private constructor with a public static factory:
+For every parsing or lookup operation, provide both a throwing and a non-throwing variant:
 
 ```cpp
-class Connection {
-    Connection(Socket s) : socket_(std::move(s)) {}  // private: pre-validated
-public:
-    static auto Create(Address addr) -> std::expected<Connection, Error> {
-        try {
-            auto socket = Socket::Connect(addr);           // may throw (third-party)
-            return Connection{std::move(socket)};
-        } catch (const std::exception& e) {
-            return std::unexpected(Error::System{e.what()}); // boundary conversion
-        }
-    }
-};
+// Throws std::invalid_argument on invalid input
+static int32_t Parse(std::string_view s);
+
+// Returns false on invalid input — never throws
+static bool TryParse(std::string_view s, int32_t& result) noexcept;
+
+// Implementation: throwing version delegates to TryXxx
+int32_t Parse(std::string_view s) {
+    int32_t result;
+    if (!TryParse(s, result))
+        throw std::invalid_argument("Invalid format: " + std::string(s));
+    return result;
+}
 ```
 
-### Error type design
+### noexcept Guidance
 
-Define domain-specific lightweight error types — NOT exception hierarchies:
-
-```cpp
-enum class ParseError { InvalidFormat, UnexpectedEof, EncodingError };
-
-struct SystemError {
-    int code;
-    std::string message;
-};
-
-using Error = std::variant<ParseError, SystemError>;
-```
-
-### Monadic chaining
-
-Prefer chaining over nested if-checks:
-
-```cpp
-auto result = Parse(input)
-    .and_then(Validate)       // short-circuits on error
-    .transform(Normalize)
-    .or_else(HandleRecoverable);
-```
+- Mark `noexcept` on functions that genuinely cannot fail (getters, comparisons, arithmetic on value types)
+- Do NOT mark `noexcept` on functions that throw (Parse, operator[] with bounds checking)
+- TryXxx methods are always `noexcept`
+- Move constructors and move assignment should be `noexcept`
+- Floating-point division by zero returns `Infinity`/`NaN` per IEEE 754 — no exception
 
 ## Parameter Design
 
@@ -249,8 +252,10 @@ For 27 detailed technique sections with code examples, see [functional-technique
 
 ## Anti-Patterns
 
-- **throw from user code**: NEVER. Return `std::expected` or `std::optional`. If you must handle third-party exceptions, catch at the boundary and convert immediately.
-- **try/catch beyond system boundary**: try/catch is ONLY for wrapping std::filesystem, JSON parsers, third-party libraries. Never use try/catch as flow control within your own logic.
+- **Using `assert` for public API validation**: `assert(index >= 0)` in operator[] is wrong — it disappears in Release builds. Throw `IndexOutOfRangeException` instead. Reserve `assert` for internal invariants that external callers can never trigger.
+- **Swallowing exceptions silently**: Empty `catch(...){}` blocks hide bugs. Either handle the exception meaningfully, log it, or let it propagate.
+- **Using exceptions for control flow**: Don't throw to signal expected conditions like "key not found" or "parse failed on user input". Provide `TryXxx` methods returning `bool` for these cases.
+- **Missing TryXxx counterpart**: Every throwing Parse/Get/Find should have a non-throwing TryParse/TryGetValue/TryFind alternative.
 - **Raw `for` loop for an expressible algorithm**: Check if `find_if`, `fold_left`, `transform`, `any_of`, or a views adaptor fits. Raw loop is the last resort.
 - **`if/else` for value selection**: When both branches produce a value, use an expression (ternary, IIFE, `value_or`) to keep the variable `const`.
 - **Premature `std::function`**: Heap-allocates for large captures, prevents inlining. Use templates for parameters, `std::move_only_function` [C++23] for stored ownership, `std::function_ref` [C++26] for non-owning. Reserve `std::function` for stored + copyable + nullable only.
@@ -276,7 +281,7 @@ When refactoring existing code to functional style:
 1. **Identify pure logic.** Find loops, conditionals, and accumulations that don't perform I/O or mutation of external state.
 2. **Extract named predicates.** Pull boolean conditions into `auto const pred = [](auto const& x) { ... };`.
 3. **Replace loops with algorithms.** Map to the quick reference table above. For complex state, define a named accumulator struct.
-4. **Introduce `std::optional`/`std::expected`.** Replace `bool + out-param` with value-or-nothing returns. Chain with monadic operations.
+4. **Introduce TryXxx pattern.** Replace `bool + out-param` with TryXxx methods returning `bool`. Use `std::optional<T>` for "no value" lookups. Throw exceptions for invalid input.
 5. **Compose strategies.** If there are fallback paths, make each a function returning `std::optional<T>` and chain with `or_else`.
 6. **Extract HOFs for duplication.** If two code paths differ only in a callback, template the shared logic.
 7. **Verify behavior preservation.** Run existing tests. Functional refactors must not change observable behavior.
