@@ -1,0 +1,22 @@
+{
+  "name": "meesong-skills",
+  "owner": {
+    "name": "MeeSong"
+  },
+  "metadata": {
+    "description": "A curated marketplace of assorted skills for everyday development.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "coding-guidelines",
+      "description": "Coding guidelines and best practices.",
+      "strict": false,
+      "source": "./",
+      "skills": [
+        "./skills/cpp-design-guidelines",
+        "./skills/python-best-practices"
+      ]
+    }
+  ]
+}
